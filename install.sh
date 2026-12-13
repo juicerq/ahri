@@ -31,7 +31,7 @@ cat > "$apps/ahri.desktop" <<DESKTOP
 Type=Application
 Name=Ahri
 Comment=Print e gravação de tela
-Exec=$bin
+Exec="$bin"
 Icon=ahri
 NoDisplay=true
 X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
@@ -41,5 +41,11 @@ kbuildsycoca6 >/dev/null 2>&1 || true
 systemctl --user daemon-reload
 systemctl --user enable ahri.service
 systemctl --user restart ahri.service
+
+sleep 1
+if ! systemctl --user is-active --quiet ahri.service; then
+    echo "O serviço do ahri não ficou de pé. Veja o motivo com: journalctl --user -u ahri -n 30" >&2
+    exit 1
+fi
 
 echo "ahri instalado. Win+Shift+S para print, Win+R para gravar."

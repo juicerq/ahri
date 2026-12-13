@@ -15,6 +15,9 @@ use crate::media::{self, Event, FPS, FramePool, PlayRequest, Proc, Quality, Sett
 use crate::text::{self, Canvas, Weight};
 use crate::{Msg, draw, record};
 
+mod widgets;
+use widgets::*;
+
 pub const ZOOM: f32 = 1.3;
 const MARGIN: f32 = 24.0;
 const HEADER: f32 = 40.0;
@@ -42,6 +45,7 @@ const SEG_GAP: f32 = 4.0;
 const GRAB: f32 = 8.0;
 const VIDEO_RADIUS: f32 = 8.0;
 const TRACK_NAMES: [&str; 2] = ["Sistema", "Microfone"];
+const TRACK_KEYS: [&str; 2] = ["1", "2"];
 
 const PANEL: [u8; 4] = [0x1b, 0x1d, 0x22, 255];
 const BORDER: [u8; 4] = [0x2b, 0x2e, 0x35, 255];
@@ -60,6 +64,13 @@ const WAVE_ON: [u8; 4] = [0xaa, 0xb0, 0xbd, 255];
 const WAVE_OFF: [u8; 4] = [0x5c, 0x60, 0x6a, 255];
 const RAIL: [u8; 4] = [0x2c, 0x2f, 0x37, 255];
 const RANGE: [u8; 4] = [0x5a, 0x5f, 0x6b, 255];
+const CARD_HOVER: [u8; 4] = [0x2c, 0x30, 0x38, 255];
+const SEG_HOVER: [u8; 4] = [0x30, 0x34, 0x3d, 255];
+const YELLOW_HOVER: [u8; 4] = [0xff, 0xd3, 0x3d, 255];
+const DANGER_HOVER: [u8; 4] = [0x3d, 0x25, 0x27, 255];
+const DANGER_TEXT: [u8; 4] = [0xff, 0x9a, 0x9a, 255];
+const KEEP_EXPORTS: usize = 3;
+const HELD_STEP: std::time::Duration = std::time::Duration::from_millis(120);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct R {
@@ -111,7 +122,16 @@ impl Layout {
         let (sw, sh) = (src.0.max(1) as f32, src.1.max(1) as f32);
         let k = (MAX_VW / sw).min(MAX_VH / sh).min(MAX_UPSCALE);
         let (dw, dh) = ((sw * k).round().max(2.0), (sh * k).round().max(2.0));
-        let col_h = SECTION + 2.0 * (CARD_H + CARD_GAP) + SECTION + 3.0 * (ROW_H + ROW_GAP) + SECTION + ROW_H + GAP + BTN_H;
+        let col_h = SECTION
+            + 2.0 * (CARD_H + CARD_GAP)
+            + SECTION
+            + 3.0 * ROW_H
+            + 2.0 * ROW_GAP
+            + CARD_GAP
+            + SECTION
+            + ROW_H
+            + GAP
+            + BTN_H;
         let box_w = dw.max(MIN_VW);
         let box_h = dh.max(col_h - TRIM_H);
         let body_h = box_h + TRIM_H;
@@ -132,7 +152,7 @@ impl Layout {
         let quality_label = cards[1].bottom() + CARD_GAP;
         let row = |i: f32| R::new(col.x, quality_label + SECTION + i * (ROW_H + ROW_GAP), COL_W, ROW_H);
         let rows = [row(0.0), row(1.0), row(2.0)];
-        let fps_label = rows[2].bottom() + ROW_GAP;
+        let fps_label = rows[2].bottom() + CARD_GAP;
         let seg_w = (COL_W - 2.0 * SEG_GAP) / 3.0;
         let seg = |i: f32| R::new(col.x + i * (seg_w + SEG_GAP), fps_label + SECTION, seg_w, ROW_H);
         let fps = [seg(0.0), seg(1.0), seg(2.0)];
@@ -164,6 +184,7 @@ struct Player {
     id: u64,
     proc: Proc,
     still: bool,
+    audio: bool,
 }
 
 struct Export {
@@ -182,12 +203,28 @@ enum Drag {
     Seek,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Grip {
+    kind: Drag,
+    resume: bool,
+    offset: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Target {
+    Card(usize),
+    Quality(usize),
+    Fps(usize),
+    Copy,
+    Discard,
+}
+
 pub enum Outcome {
     Nothing,
     Redraw,
     Close,
     Copied(PathBuf),
-    Failed(String),
+    Failed(&'static str, String),
 }
 
 pub struct Review {
@@ -220,8 +257,15 @@ pub struct Review {
     pool: FramePool,
     export: Option<Export>,
     copying: bool,
+    failed: bool,
     started: bool,
-    drag: Option<(Drag, bool)>,
+    drag: Option<Grip>,
+    hover: Option<Target>,
+    silent: bool,
+    resume_on_release: bool,
+    last_step: Option<std::time::Instant>,
+    focused: bool,
+    done: Vec<Export>,
     tx: Sender<Msg>,
 }
 
@@ -262,6 +306,8 @@ impl Review {
                 duration: duration.max(MIN_CLIP),
                 bytes,
                 fps: media::RECORD_FPS as f32,
+                width: src_size.0,
+                calibration: 1.0,
             },
             src_size,
             tracks: (0..TRACK_NAMES.len())
@@ -286,8 +332,15 @@ impl Review {
             pool: FramePool::default(),
             export: None,
             copying: false,
+            failed: false,
             started: false,
             drag: None,
+            hover: None,
+            silent: false,
+            resume_on_release: false,
+            last_step: None,
+            focused: true,
+            done: Vec::new(),
             tx,
         };
         review.auto_quality();
@@ -326,13 +379,29 @@ impl Review {
             .unwrap_or(Quality::Minimal);
     }
 
-    fn export_key(&self) -> Settings {
-        let mut s = self.settings(self.quality);
+    fn key_for(&self, quality: Quality) -> Settings {
+        let mut s = self.settings(quality);
         if !self.source.trimmed(s.from, s.to) {
             s.from = 0.0;
             s.to = f32::MAX;
         }
+        if !self.source.reduces_fps(s.fps) {
+            s.fps = u32::MAX;
+        }
         s
+    }
+
+    fn export_key(&self) -> Settings {
+        self.key_for(self.quality)
+    }
+
+    fn exact(&self, quality: Quality) -> Option<u64> {
+        let key = self.key_for(quality);
+        self.export
+            .iter()
+            .chain(&self.done)
+            .find(|e| e.key == key)
+            .and_then(|e| e.size)
     }
 
     fn ensure_export(&mut self) {
@@ -342,6 +411,11 @@ impl Review {
             return;
         }
         self.cancel_export();
+        if let Some(i) = self.done.iter().position(|e| e.key == key) {
+            self.export = Some(self.done.remove(i));
+            self.base_dirty = true;
+            return;
+        }
         let id = media::next_id();
         let path = record::export_path(&self.source.path, id);
         let settings = self.settings(self.quality);
@@ -364,19 +438,39 @@ impl Review {
     }
 
     fn cancel_export(&mut self) {
-        if let Some(e) = self.export.take() {
-            if let Some(p) = &e.proc {
-                p.kill();
+        let Some(e) = self.export.take() else { return };
+        if e.size.is_some() {
+            self.done.push(e);
+            if self.done.len() > KEEP_EXPORTS {
+                let old = self.done.remove(0);
+                let _ = std::fs::remove_file(&old.path);
             }
+            return;
+        }
+        if let Some(p) = &e.proc {
+            p.kill();
+        }
+        let _ = std::fs::remove_file(&e.path);
+    }
+
+    fn drop_exports(&mut self) {
+        self.cancel_export();
+        for e in self.done.drain(..) {
             let _ = std::fs::remove_file(&e.path);
         }
     }
 
     fn start_player(&mut self, at: f32) {
         self.stop_player();
+        self.resume_on_release = false;
         let at = at.clamp(self.from, (self.to - 0.05).max(self.from));
         let id = media::next_id();
-        let tracks = self.settings(self.quality).tracks;
+        let tracks = if self.silent {
+            Vec::new()
+        } else {
+            self.settings(self.quality).tracks
+        };
+        let audio = tracks.iter().any(|&t| t);
         let req = PlayRequest {
             path: &self.source.path,
             from: at,
@@ -390,7 +484,12 @@ impl Review {
         self.hold_end = false;
         match media::play(req, id, self.pool.clone(), self.tx.clone()) {
             Ok(proc) => {
-                self.player = Some(Player { id, proc, still: false });
+                self.player = Some(Player {
+                    id,
+                    proc,
+                    still: false,
+                    audio,
+                });
                 self.playing = true;
             }
             Err(e) => {
@@ -430,6 +529,9 @@ impl Review {
             self.still_wanted = Some(at);
             return;
         }
+        if let Some(p) = self.player.take() {
+            p.proc.kill();
+        }
         let id = media::next_id();
         let req = PlayRequest {
             path: &self.source.path,
@@ -440,7 +542,14 @@ impl Review {
             still: true,
         };
         match media::play(req, id, self.pool.clone(), self.tx.clone()) {
-            Ok(proc) => self.player = Some(Player { id, proc, still: true }),
+            Ok(proc) => {
+                self.player = Some(Player {
+                    id,
+                    proc,
+                    still: true,
+                    audio: false,
+                })
+            }
             Err(e) => eprintln!("ahri: still: {e}"),
         }
     }
@@ -461,7 +570,8 @@ impl Review {
                     self.frames = index + 1;
                     self.hold_end = false;
                 }
-                if !self.started {
+                let first = !self.started;
+                if first {
                     self.started = true;
                     media::load_waves(&self.source.path, self.id, self.tx.clone());
                     self.ensure_export();
@@ -469,9 +579,12 @@ impl Review {
                 if let Some(old) = self.frame.replace(data) {
                     self.pool.recycle(old);
                 }
+                if first {
+                    return self.resume_copy();
+                }
                 Outcome::Redraw
             }
-            Event::Ended { id } => {
+            Event::Ended { id, failed } => {
                 let Some(player) = self.player.take_if(|p| p.id == id) else {
                     return Outcome::Nothing;
                 };
@@ -481,7 +594,11 @@ impl Review {
                     }
                     return Outcome::Nothing;
                 }
-                if self.frames == 0 {
+                if self.frames == 0 && player.audio && failed && !self.silent {
+                    eprintln!("ahri: preview with audio failed, playing without sound");
+                    self.silent = true;
+                    self.start_player(self.pos);
+                } else if self.frames == 0 {
                     self.playing = false;
                 } else if self.drag.is_none() {
                     self.start_player(self.from);
@@ -489,13 +606,29 @@ impl Review {
                 }
                 Outcome::Redraw
             }
-            Event::Probed { review, secs, fps } => {
+            Event::Probed {
+                review,
+                secs,
+                fps,
+                size,
+            } => {
                 if review != self.id {
                     return Outcome::Nothing;
                 }
                 let mut changed = false;
+                let mut stale = false;
+                if let Some(size) = size.filter(|&s| s != self.src_size) {
+                    self.src_size = size;
+                    self.source.width = size.0;
+                    stale = true;
+                }
                 if let Some(fps) = fps.filter(|f| (f - self.source.fps).abs() > 0.01) {
                     self.source.fps = fps;
+                    stale = true;
+                }
+                if stale {
+                    self.drop_exports();
+                    self.source.calibration = 1.0;
                     changed = true;
                 }
                 if let Some(secs) = secs.filter(|s| (s - self.source.duration).abs() > 0.001) {
@@ -511,12 +644,12 @@ impl Review {
                 if !changed {
                     return Outcome::Nothing;
                 }
-                if self.started {
-                    self.ensure_export();
-                } else {
-                    self.auto_quality();
-                }
                 self.base_dirty = true;
+                if self.started || self.copying {
+                    self.ensure_export();
+                    return self.resume_copy();
+                }
+                self.auto_quality();
                 Outcome::Redraw
             }
             Event::Wave { review, track, peaks } => {
@@ -533,7 +666,7 @@ impl Review {
                 }
                 self.ensure_export();
                 self.base_dirty = true;
-                Outcome::Redraw
+                self.resume_copy()
             }
             Event::Progress { id, done } => {
                 let Some(e) = self.export.as_mut().filter(|e| e.id == id) else {
@@ -555,9 +688,11 @@ impl Review {
                 match result {
                     Ok(size) => {
                         e.size = Some(size);
+                        self.source.calibrate(&e.key, size);
                         if self.copying {
                             return self.finish();
                         }
+                        self.ensure_export();
                         Outcome::Redraw
                     }
                     Err(err) => {
@@ -566,7 +701,7 @@ impl Review {
                         self.export = None;
                         if self.copying {
                             self.copying = false;
-                            return Outcome::Failed(err);
+                            return self.fail("Não foi possível preparar o vídeo", err);
                         }
                         Outcome::Redraw
                     }
@@ -575,14 +710,36 @@ impl Review {
         }
     }
 
+    fn resume_copy(&mut self) -> Outcome {
+        if !self.copying {
+            return Outcome::Redraw;
+        }
+        match &self.export {
+            Some(e) if e.size.is_some() => self.finish(),
+            Some(_) => Outcome::Redraw,
+            None => {
+                self.copying = false;
+                self.fail(
+                    "Não foi possível preparar o vídeo",
+                    "O ffmpeg não pôde ser iniciado.".into(),
+                )
+            }
+        }
+    }
+
     fn copy(&mut self) -> Outcome {
         if self.copying {
             return Outcome::Nothing;
         }
-        self.release();
         self.ensure_export();
+        if self.export.is_none() {
+            return self.fail(
+                "Não foi possível preparar o vídeo",
+                "O ffmpeg não pôde ser iniciado.".into(),
+            );
+        }
         let Some(export) = &self.export else {
-            return Outcome::Failed("não foi possível preparar o vídeo".into());
+            return Outcome::Nothing;
         };
         if export.size.is_some() {
             return self.finish();
@@ -592,34 +749,69 @@ impl Review {
         Outcome::Redraw
     }
 
+    fn fail(&mut self, title: &'static str, body: String) -> Outcome {
+        self.failed = true;
+        self.base_dirty = true;
+        Outcome::Failed(title, body)
+    }
+
     fn finish(&mut self) -> Outcome {
         let Some(export) = self.export.take() else {
             return Outcome::Nothing;
         };
-        self.stop_player();
         let out = match record::publish(&export.path, &self.source.path) {
             Ok(out) => out,
             Err(e) => {
                 self.copying = false;
-                return Outcome::Failed(format!("{}: {e}", export.path.display()));
+                self.base_dirty = true;
+                let dir = self
+                    .source
+                    .path
+                    .parent()
+                    .unwrap_or(&self.source.path)
+                    .display()
+                    .to_string();
+                self.export = Some(export);
+                return self.fail(
+                    "Não foi possível salvar o vídeo",
+                    format!("{dir}: {}.", record::explain(&e)),
+                );
             }
         };
+        self.stop_player();
+        self.drop_exports();
         let _ = std::fs::remove_file(&self.source.path);
         Outcome::Copied(out)
     }
 
-    pub fn keep(&mut self) {
+    pub fn keep(&mut self) -> PathBuf {
         self.stop_player();
-        self.cancel_export();
-        if let Err(e) = record::publish(&self.source.path, &self.source.path) {
-            eprintln!("ahri: keep {}: {e}", self.source.path.display());
-        }
+        self.drop_exports();
+        let raw = &self.source.path;
+        record::publish(raw, raw).unwrap_or_else(|e| {
+            eprintln!("ahri: keep {}: {e}", raw.display());
+            raw.clone()
+        })
     }
 
     pub fn discard(&mut self) {
-        self.stop_player();
-        self.cancel_export();
-        let _ = std::fs::remove_file(&self.source.path);
+        let kept = self.keep();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || match record::trash(&kept) {
+            Ok(()) => {
+                eprintln!("ahri: discarded {}", kept.display());
+                let body = "Ela está na lixeira, caso precise.".into();
+                let _ = tx.send(Msg::Confirm("Gravação descartada".into(), body));
+            }
+            Err(e) => {
+                eprintln!("ahri: trash {}: {e}", kept.display());
+                let body = format!(
+                    "O vídeo continua em {}. Apague por lá se não precisar dele.",
+                    kept.display()
+                );
+                let _ = tx.send(Msg::Notify("Não foi possível mover para a lixeira".into(), body));
+            }
+        });
     }
 
     fn toggle_play(&mut self) -> Outcome {
@@ -699,19 +891,42 @@ impl Review {
         self.ensure_export();
     }
 
-    fn seek(&mut self, t: f32) -> Outcome {
-        let t = t.clamp(self.from, self.to);
-        if self.playing {
-            self.start_player(t);
-        } else {
-            self.pos = t;
-            self.show_still(t);
+    fn seek(&mut self, t: f32, held: bool) -> Outcome {
+        if held {
+            let now = std::time::Instant::now();
+            if self.last_step.is_some_and(|at| now.duration_since(at) < HELD_STEP) {
+                return Outcome::Nothing;
+            }
+            self.last_step = Some(now);
         }
+        let t = t.clamp(self.from, self.to);
+        if self.playing && !held {
+            self.start_player(t);
+            return Outcome::Redraw;
+        }
+        if self.playing {
+            self.pause();
+            self.resume_on_release = true;
+        }
+        self.pos = t;
+        self.show_still(t);
         Outcome::Redraw
     }
 
-    pub fn key(&mut self, key: Keysym, ctrl: bool) -> Outcome {
-        if self.copying && key != Keysym::Escape {
+    pub fn key_released(&mut self, key: Keysym) -> Outcome {
+        if self.drag.is_some() || self.copying {
+            self.resume_on_release = false;
+            return Outcome::Nothing;
+        }
+        if matches!(key, Keysym::Left | Keysym::Right) && self.resume_on_release {
+            self.start_player(self.pos);
+            return Outcome::Redraw;
+        }
+        Outcome::Nothing
+    }
+
+    pub fn key(&mut self, key: Keysym, ctrl: bool, shift: bool, held: bool) -> Outcome {
+        if (self.copying || self.drag.is_some()) && key != Keysym::Escape {
             return Outcome::Nothing;
         }
         match key {
@@ -720,15 +935,15 @@ impl Review {
                 Outcome::Close
             }
             Keysym::c | Keysym::C if ctrl => self.copy(),
-            Keysym::Return | Keysym::KP_Enter => self.copy(),
+            Keysym::Return => self.copy(),
             Keysym::space => self.toggle_play(),
-            Keysym::_1 | Keysym::KP_1 => self.toggle_track(0),
-            Keysym::_2 | Keysym::KP_2 => self.toggle_track(1),
+            Keysym::_1 => self.toggle_track(0),
+            Keysym::_2 => self.toggle_track(1),
             Keysym::Up => self.step_quality(-1),
             Keysym::Down => self.step_quality(1),
             Keysym::f | Keysym::F if !ctrl => self.cycle_fps(),
-            Keysym::Left => self.seek(self.current_pos() - 1.0),
-            Keysym::Right => self.seek(self.current_pos() + 1.0),
+            Keysym::Left => self.seek(self.current_pos() - if shift { 0.1 } else { 1.0 }, held),
+            Keysym::Right => self.seek(self.current_pos() + if shift { 0.1 } else { 1.0 }, held),
             Keysym::i | Keysym::I if !ctrl => {
                 let t = self.current_pos();
                 self.from = self.clamp_from(t);
@@ -765,85 +980,118 @@ impl Review {
         b.x + (t / self.source.duration).clamp(0.0, 1.0) * b.w
     }
 
-    fn drag_at(&self, x: f32, y: f32) -> Option<Drag> {
+    fn drag_at(&self, x: f32, y: f32) -> Option<(Drag, f32)> {
         let zone = self.lay.bar.grow(GRAB, GRAB / 2.0);
         if !zone.contains(x, y) {
             return None;
         }
-        let (df, dt) = ((x - self.x_at(self.from)).abs(), (x - self.x_at(self.to)).abs());
+        let (xf, xt) = (self.x_at(self.from), self.x_at(self.to));
+        let (df, dt) = ((x - xf).abs(), (x - xt).abs());
         if df <= GRAB && df <= dt {
-            Some(Drag::From)
+            Some((Drag::From, xf - x))
         } else if dt <= GRAB {
-            Some(Drag::To)
+            Some((Drag::To, xt - x))
         } else {
-            Some(Drag::Seek)
+            Some((Drag::Seek, 0.0))
         }
     }
 
+    fn discard_rect(&self) -> R {
+        let p = self.lay.panel;
+        let s = self.scale;
+        let w = text::width("descartar", 12.0 * s, Weight::Regular) / s + 6.0 + keycap_width("Esc", s);
+        R::new(p.right() - 14.0 - w - 6.0, p.y + 7.0, w + 12.0, 26.0)
+    }
+
+    fn target_at(&self, x: f32, y: f32) -> Option<Target> {
+        if self.discard_rect().contains(x, y) {
+            return Some(Target::Discard);
+        }
+        if self.copying {
+            return None;
+        }
+        let lay = &self.lay;
+        if let Some((i, _)) = lay
+            .cards
+            .iter()
+            .zip(&self.tracks)
+            .enumerate()
+            .find(|(_, (r, t))| !t.missing && r.contains(x, y))
+        {
+            return Some(Target::Card(i));
+        }
+        if let Some(i) = lay.rows.iter().position(|r| r.contains(x, y)) {
+            return Some(Target::Quality(i));
+        }
+        if let Some(i) = lay.fps.iter().position(|r| r.contains(x, y)) {
+            return Some(Target::Fps(i));
+        }
+        lay.button.contains(x, y).then_some(Target::Copy)
+    }
+
     pub fn cursor_at(&self, x: f32, y: f32) -> Shape {
-        if let Some((d, _)) = self.drag {
-            return if d == Drag::Seek {
+        if let Some(grip) = self.drag {
+            return if grip.kind == Drag::Seek {
                 Shape::Grabbing
             } else {
                 Shape::EwResize
             };
         }
-        match self.drag_at(x, y) {
-            Some(Drag::Seek) => return Shape::Pointer,
-            Some(_) => return Shape::EwResize,
-            None => {}
+        if !self.copying {
+            match self.drag_at(x, y) {
+                Some((Drag::Seek, _)) => return Shape::Pointer,
+                Some(_) => return Shape::EwResize,
+                None => {}
+            }
         }
-        let clickable = self.lay.video_box.contains(x, y)
-            || self
-                .lay
-                .cards
-                .iter()
-                .zip(&self.tracks)
-                .any(|(r, t)| !t.missing && r.contains(x, y))
-            || self.lay.rows.iter().any(|r| r.contains(x, y))
-            || self.lay.fps.iter().any(|r| r.contains(x, y))
-            || self.lay.button.contains(x, y);
-        if clickable { Shape::Pointer } else { Shape::Default }
+        let video = !self.copying && self.lay.video_box.contains(x, y);
+        if video || self.target_at(x, y).is_some() {
+            Shape::Pointer
+        } else {
+            Shape::Default
+        }
     }
 
     pub fn press(&mut self, x: f32, y: f32) -> Outcome {
         if self.copying {
+            if self.target_at(x, y) == Some(Target::Discard) {
+                self.discard();
+                return Outcome::Close;
+            }
             return Outcome::Nothing;
         }
-        if let Some(d) = self.drag_at(x, y) {
-            let was_playing = self.playing;
-            if was_playing {
+        if let Some((kind, offset)) = self.drag_at(x, y) {
+            let resume = self.playing || std::mem::take(&mut self.resume_on_release);
+            if self.playing {
                 self.pause();
             }
-            self.drag = Some((d, was_playing));
+            self.drag = Some(Grip { kind, resume, offset });
             self.motion(x, y);
             return Outcome::Redraw;
         }
         if self.lay.video_box.contains(x, y) {
             return self.toggle_play();
         }
-        if let Some(i) = self.lay.cards.iter().position(|r| r.contains(x, y)) {
-            return self.toggle_track(i);
+        match self.target_at(x, y) {
+            Some(Target::Card(i)) => self.toggle_track(i),
+            Some(Target::Quality(i)) => self.set_quality(Quality::ALL[i]),
+            Some(Target::Fps(i)) => self.set_fps(FPS[i]),
+            Some(Target::Copy) => self.copy(),
+            Some(Target::Discard) => {
+                self.discard();
+                Outcome::Close
+            }
+            None => Outcome::Nothing,
         }
-        if let Some(i) = self.lay.rows.iter().position(|r| r.contains(x, y)) {
-            return self.set_quality(Quality::ALL[i]);
-        }
-        if let Some(i) = self.lay.fps.iter().position(|r| r.contains(x, y)) {
-            return self.set_fps(FPS[i]);
-        }
-        if self.lay.button.contains(x, y) {
-            return self.copy();
-        }
-        Outcome::Nothing
     }
 
-    pub fn motion(&mut self, x: f32, _y: f32) -> Outcome {
-        let Some((d, _)) = self.drag else {
-            return Outcome::Nothing;
+    pub fn motion(&mut self, x: f32, y: f32) -> Outcome {
+        let Some(grip) = self.drag else {
+            return self.set_hover(self.target_at(x, y));
         };
-        let t = self.time_at(x);
-        let before = self.pos;
-        match d {
+        let t = self.time_at(x + grip.offset);
+        let before = (self.pos, self.from, self.to);
+        match grip.kind {
             Drag::From => {
                 self.from = self.clamp_from(t);
                 self.pos = self.from;
@@ -854,25 +1102,62 @@ impl Review {
             }
             Drag::Seek => self.pos = t.clamp(self.from, self.to),
         }
-        if self.pos == before {
+        if (self.pos, self.from, self.to) == before {
             return Outcome::Nothing;
+        }
+        if grip.kind != Drag::Seek {
+            self.base_dirty = true;
         }
         self.show_still(self.pos);
         Outcome::Redraw
     }
 
+    pub fn leave(&mut self) -> Outcome {
+        self.set_hover(None)
+    }
+
+    pub fn focus_lost(&mut self) -> Outcome {
+        let resumed = std::mem::take(&mut self.resume_on_release);
+        if !resumed && !self.focused {
+            return Outcome::Nothing;
+        }
+        self.focused = false;
+        self.base_dirty = true;
+        Outcome::Redraw
+    }
+
+    pub fn focus_gained(&mut self) -> Outcome {
+        if self.focused {
+            return Outcome::Nothing;
+        }
+        self.focused = true;
+        self.base_dirty = true;
+        Outcome::Redraw
+    }
+
+    fn set_hover(&mut self, hover: Option<Target>) -> Outcome {
+        if hover == self.hover {
+            return Outcome::Nothing;
+        }
+        self.hover = hover;
+        self.base_dirty = true;
+        Outcome::Redraw
+    }
+
     pub fn release(&mut self) -> Outcome {
-        let Some((d, was_playing)) = self.drag.take() else {
+        let Some(grip) = self.drag.take() else {
             return Outcome::Nothing;
         };
-        if d != Drag::Seek {
+        if grip.kind != Drag::Seek {
             self.trimmed_changed();
-            if d == Drag::To {
+            if grip.kind == Drag::To {
                 self.pos = self.from;
             }
         }
-        if was_playing {
+        if grip.resume {
             self.start_player(self.pos);
+        } else if grip.kind == Drag::To {
+            self.show_still(self.pos);
         }
         Outcome::Redraw
     }
@@ -950,7 +1235,7 @@ impl Review {
             return;
         };
         let t = Transform::from_scale(s, s);
-        if !self.playing && self.drag.is_none() {
+        if !self.playing && !self.resume_on_release && self.drag.is_none() {
             let v = self.lay.video;
             let (cx, cy) = (v.x + v.w / 2.0, v.y + v.h / 2.0);
             if let Some(c) = PathBuilder::from_circle(cx, cy, 20.0) {
@@ -986,17 +1271,28 @@ impl Review {
             t,
         );
 
+        let (from_txt, to_txt) = (stamp(self.from), stamp(self.to));
+        let stamp_w = |txt: &str| text::width(txt, 11.0 * s, Weight::Regular) / s;
+        let (iw, ow) = (keycap_width("I", s), keycap_width("O", s));
+        let key_y = b.bottom() + 3.5;
+        let ix = b.x + stamp_w(&from_txt) + 6.0;
+        let ox = b.right() - stamp_w(&to_txt) - 6.0 - ow;
+        keycap_bg(&mut pm, ix, key_y, iw, false, t);
+        keycap_bg(&mut pm, ox, key_y, ow, false, t);
+
         let mut c = Canvas {
             data,
             width: w,
             height: h,
         };
+        keycap_text(&mut c, s, ix, key_y, "I", false, !self.focused);
+        keycap_text(&mut c, s, ox, key_y, "O", false, !self.focused);
         let base = b.bottom() + 15.0;
         let clip = self.to - self.from;
-        let center = if self.drag == Some((Drag::Seek, true)) || self.drag == Some((Drag::Seek, false)) {
-            clock(pos)
+        let center = if matches!(self.drag, Some(Grip { kind: Drag::Seek, .. })) {
+            stamp(pos)
         } else {
-            seconds(clip)
+            length(clip)
         };
         label(
             &mut c,
@@ -1006,7 +1302,7 @@ impl Review {
             11.0,
             Weight::Regular,
             MUTED,
-            &clock(self.from),
+            &from_txt,
             Align::Left,
         );
         label(
@@ -1028,7 +1324,7 @@ impl Review {
             11.0,
             Weight::Regular,
             MUTED,
-            &clock(self.to),
+            &to_txt,
             Align::Right,
         );
     }
@@ -1072,29 +1368,36 @@ impl Review {
         let t = Transform::from_scale(s, s);
         let (w, h) = self.px;
         let lay = self.lay;
+        let exact: Vec<Option<u64>> = Quality::ALL.iter().map(|&q| self.exact(q)).collect();
+        let sizes: Vec<u64> = Quality::ALL
+            .iter()
+            .zip(&exact)
+            .map(|(&q, e)| e.unwrap_or_else(|| self.source.estimate(&self.settings(q))))
+            .collect();
+        let fixed: Vec<bool> = exact.iter().map(Option::is_some).collect();
         let q_sizes: Vec<(Quality, String, bool)> = Quality::ALL
             .iter()
-            .map(|&q| {
-                let exact = self
-                    .export
-                    .as_ref()
-                    .filter(|e| q == self.quality && e.key == self.export_key())
-                    .and_then(|e| e.size);
-                match exact {
-                    Some(b) => (q, megabytes(b), true),
-                    None => (
-                        q,
-                        format!("~{}", megabytes(self.source.estimate(&self.settings(q)))),
-                        false,
-                    ),
+            .zip(ordered(sizes, &fixed))
+            .zip(&fixed)
+            .map(|((&q, b), &known)| {
+                if known {
+                    (q, megabytes(b), true)
+                } else {
+                    (q, format!("~{}", megabytes(b)), false)
                 }
             })
             .collect();
+        let discard = self.discard_rect();
         self.base.data_mut().copy_from_slice(self.chrome.data());
         let mut pm = self.base.as_mut();
 
         for (i, (card, track)) in lay.cards.iter().zip(&self.tracks).enumerate() {
-            fill(&mut pm, *card, 7.0, CARD, t);
+            let bg = if self.hover == Some(Target::Card(i)) {
+                CARD_HOVER
+            } else {
+                CARD
+            };
+            fill(&mut pm, *card, 7.0, bg, t);
             let on = track.on && !track.missing;
             let ink = if on { TEXT } else { MUTED };
             let (ix, iy) = (card.x + 10.0, card.y + 9.0);
@@ -1104,6 +1407,8 @@ impl Review {
                 mic(&mut pm, ix, iy, ink, t);
             }
             if !track.missing {
+                let kw = keycap_width(TRACK_KEYS[i], s);
+                keycap_bg(&mut pm, card.right() - 42.0 - kw, card.y + 9.0, kw, false, t);
                 let sw = R::new(card.right() - 10.0 - 24.0, card.y + 10.0, 24.0, 14.0);
                 fill(&mut pm, sw, 7.0, if on { YELLOW } else { SWITCH_OFF }, t);
                 let kx = if on { sw.right() - 7.0 } else { sw.x + 7.0 };
@@ -1122,30 +1427,49 @@ impl Review {
             wave(&mut pm, area, track.peaks.as_deref(), on, kept, t);
         }
 
-        for (row, &q) in lay.rows.iter().zip(&Quality::ALL) {
+        for (i, (row, &q)) in lay.rows.iter().zip(&Quality::ALL).enumerate() {
             if q == self.quality {
                 fill(&mut pm, *row, 6.0, SELECTED, t);
+            } else if self.hover == Some(Target::Quality(i)) {
+                fill(&mut pm, *row, 6.0, CARD, t);
             }
         }
-        for (seg, &f) in lay.fps.iter().zip(&FPS) {
-            fill(&mut pm, *seg, 6.0, if f == self.fps { SELECTED } else { CARD }, t);
+        for (i, (seg, &f)) in lay.fps.iter().zip(&FPS).enumerate() {
+            let bg = if f == self.fps {
+                SELECTED
+            } else if self.hover == Some(Target::Fps(i)) {
+                SEG_HOVER
+            } else {
+                CARD
+            };
+            fill(&mut pm, *seg, 6.0, bg, t);
         }
+        if self.hover == Some(Target::Discard) {
+            fill(&mut pm, discard, 6.0, DANGER_HOVER, t);
+        }
+        let fps_kw = keycap_width("F", s);
+        keycap_bg(&mut pm, lay.col.right() - fps_kw, lay.fps_label - 1.5, fps_kw, false, t);
 
         let btn = lay.button;
-        fill(&mut pm, btn, 7.0, YELLOW, t);
+        let btn_bg = if self.hover == Some(Target::Copy) && !self.copying {
+            YELLOW_HOVER
+        } else {
+            YELLOW
+        };
+        fill(&mut pm, btn, 7.0, btn_bg, t);
         let progress = self.export.as_ref().map(|e| e.progress).unwrap_or(0.0);
         if self.copying {
             fill(
                 &mut pm,
-                R::new(btn.x + 6.0, btn.bottom() - 5.0, btn.w - 12.0, 2.0),
-                1.0,
-                [0, 0, 0, 50],
+                R::new(btn.x + 10.0, btn.bottom() - 11.0, btn.w - 20.0, 3.0),
+                1.5,
+                [0, 0, 0, 45],
                 t,
             );
             fill(
                 &mut pm,
-                R::new(btn.x + 6.0, btn.bottom() - 5.0, (btn.w - 12.0) * progress, 2.0),
-                1.0,
+                R::new(btn.x + 10.0, btn.bottom() - 11.0, (btn.w - 20.0) * progress, 3.0),
+                1.5,
                 INK,
                 t,
             );
@@ -1169,7 +1493,7 @@ impl Review {
         let after = label(&mut c, s, hx, hb, 13.0, Weight::Medium, TEXT, "Gravação", Align::Left);
         let meta = format!(
             "{} · {}×{}",
-            clock(self.source.duration),
+            length(self.source.duration),
             self.src_size.0,
             self.src_size.1
         );
@@ -1184,7 +1508,7 @@ impl Review {
             &meta,
             Align::Left,
         );
-        keycap_text(&mut c, s, esc_x, lay.panel.y + 12.0, "Esc", false);
+        keycap_text(&mut c, s, esc_x, lay.panel.y + 12.0, "Esc", false, !self.focused);
         label(
             &mut c,
             s,
@@ -1192,7 +1516,11 @@ impl Review {
             hb,
             12.0,
             Weight::Regular,
-            MUTED,
+            if self.hover == Some(Target::Discard) {
+                DANGER_TEXT
+            } else {
+                MUTED
+            },
             "descartar",
             Align::Right,
         );
@@ -1226,6 +1554,10 @@ impl Review {
                     "sem faixa",
                     Align::Right,
                 );
+            } else {
+                let key = TRACK_KEYS[i];
+                let kx = card.right() - 42.0 - keycap_width(key, s);
+                keycap_text(&mut c, s, kx, card.y + 9.0, key, false, !self.focused);
             }
         }
         section(&mut c, lay.quality_label, "QUALIDADE");
@@ -1263,6 +1595,15 @@ impl Review {
             );
         }
         section(&mut c, lay.fps_label, "FPS");
+        keycap_text(
+            &mut c,
+            s,
+            lay.col.right() - fps_kw,
+            lay.fps_label - 1.5,
+            "F",
+            false,
+            !self.focused,
+        );
         for (seg, &f) in lay.fps.iter().zip(&FPS) {
             let sel = f == self.fps;
             label(
@@ -1283,8 +1624,8 @@ impl Review {
             label(
                 &mut c,
                 s,
-                btn.x + 12.0,
-                bb,
+                btn.x + 10.0,
+                btn.y + 19.0,
                 13.0,
                 Weight::Medium,
                 INK,
@@ -1300,10 +1641,14 @@ impl Review {
                 13.0,
                 Weight::Medium,
                 INK,
-                "Copiar",
+                if self.failed {
+                    "Tentar de novo"
+                } else {
+                    "Salvar e copiar"
+                },
                 Align::Left,
             );
-            keycap_text(&mut c, s, ctrl_x, btn.y + 10.0, "Ctrl C", true);
+            keycap_text(&mut c, s, ctrl_x, btn.y + 10.0, "Ctrl C", true, !self.focused);
         }
     }
 }
@@ -1319,261 +1664,51 @@ impl Drop for Review {
     }
 }
 
-fn paint(c: [u8; 4]) -> tiny_skia::Paint<'static> {
-    draw::paint(draw::rgba(c[0], c[1], c[2], c[3]))
+fn tenths(t: f32) -> u32 {
+    (t.max(0.0) * 10.0).round() as u32
 }
 
-fn fill(pm: &mut PixmapMut, r: R, radius: f32, c: [u8; 4], t: Transform) {
-    if r.w <= 0.0 || r.h <= 0.0 {
-        return;
-    }
-    let path = if radius > 0.0 {
-        draw::rounded(
-            Rect::from_xywh(r.x, r.y, r.w, r.h).unwrap_or(Rect::from_xywh(0.0, 0.0, 1.0, 1.0).unwrap()),
-            radius.min(r.w / 2.0).min(r.h / 2.0),
-        )
-    } else {
-        Rect::from_xywh(r.x, r.y, r.w, r.h).map(PathBuilder::from_rect)
-    };
-    if let Some(p) = path {
-        pm.fill_path(&p, &paint(c), FillRule::Winding, t, None);
-    }
+pub fn stamp(t: f32) -> String {
+    let n = tenths(t);
+    format!("{}:{:02},{}", n / 600, n / 10 % 60, n % 10)
 }
 
-#[derive(Clone, Copy)]
-enum Align {
-    Left,
-    Center,
-    Right,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn label(
-    c: &mut Canvas,
-    s: f32,
-    x: f32,
-    baseline: f32,
-    size: f32,
-    weight: Weight,
-    color: [u8; 4],
-    txt: &str,
-    align: Align,
-) -> f32 {
-    let px = size * s;
-    let tw = text::width(txt, px, weight);
-    let x = x * s;
-    let start = match align {
-        Align::Left => x,
-        Align::Center => x - tw / 2.0,
-        Align::Right => x - tw,
-    };
-    text::draw(c, start.round(), (baseline * s).round(), px, weight, color, txt) / s
-}
-
-const KEY_H: f32 = 16.0;
-const KEY_PAD: f32 = 5.0;
-
-fn keycap_width(txt: &str, s: f32) -> f32 {
-    text::width(txt, 10.0 * s, Weight::Medium) / s + KEY_PAD * 2.0
-}
-
-fn keycap_bg(pm: &mut PixmapMut, x: f32, y: f32, w: f32, on_yellow: bool, t: Transform) {
-    let r = R::new(x, y, w, KEY_H);
-    if on_yellow {
-        fill(pm, r, 4.0, [0, 0, 0, 40], t);
-    } else {
-        fill(pm, r, 4.0, [0x3a, 0x3d, 0x46, 255], t);
-        fill(pm, r.grow(-1.0, -1.0), 3.0, [0x2c, 0x2f, 0x37, 255], t);
-    }
-}
-
-fn keycap_text(c: &mut Canvas, s: f32, x: f32, y: f32, txt: &str, on_yellow: bool) {
-    let color = if on_yellow { INK } else { [0xd7, 0xd9, 0xde, 255] };
-    label(
-        c,
-        s,
-        x + KEY_PAD,
-        y + 11.5,
-        10.0,
-        Weight::Medium,
-        color,
-        txt,
-        Align::Left,
-    );
-}
-
-fn wave(pm: &mut PixmapMut, area: R, peaks: Option<&[f32]>, on: bool, kept: (f32, f32), t: Transform) {
-    let step = 4.0;
-    let n = (area.w / step).floor() as usize;
-    let mid = area.y + area.h / 2.0;
-    let color = match (peaks.is_some(), on) {
-        (false, _) => SWITCH_OFF,
-        (true, true) => WAVE_ON,
-        (true, false) => WAVE_OFF,
-    };
-    let mut inside = PathBuilder::new();
-    let mut outside = PathBuilder::new();
-    for i in 0..n {
-        let amp = peaks.map_or(0.0, |p| {
-            let a = i * WAVE_BUCKETS / n;
-            let b = ((i + 1) * WAVE_BUCKETS / n).max(a + 1).min(p.len());
-            p[a.min(p.len())..b].iter().copied().fold(0.0, f32::max)
-        });
-        let bh = (loudness(amp) * area.h).clamp(1.5, area.h);
-        let x = area.x + i as f32 * step + 0.8;
-        let frac = (i as f32 + 0.5) / n as f32;
-        let pb = if frac >= kept.0 && frac <= kept.1 {
-            &mut inside
-        } else {
-            &mut outside
-        };
-        if let Some(r) = Rect::from_xywh(x, mid - bh / 2.0, 2.4, bh) {
-            pb.push_rect(r);
-        }
-    }
-    if let Some(p) = inside.finish() {
-        pm.fill_path(&p, &paint(color), FillRule::Winding, t, None);
-    }
-    if let Some(p) = outside.finish() {
-        pm.fill_path(&p, &paint(SWITCH_OFF), FillRule::Winding, t, None);
-    }
-}
-
-fn speaker(pm: &mut PixmapMut, x: f32, y: f32, c: [u8; 4], t: Transform) {
-    let mut body = PathBuilder::new();
-    body.move_to(x + 1.0, y + 5.0);
-    body.line_to(x + 4.0, y + 5.0);
-    body.line_to(x + 7.5, y + 2.0);
-    body.line_to(x + 7.5, y + 14.0);
-    body.line_to(x + 4.0, y + 11.0);
-    body.line_to(x + 1.0, y + 11.0);
-    body.close();
-    if let Some(p) = body.finish() {
-        pm.fill_path(&p, &paint(c), FillRule::Winding, t, None);
-    }
-    let stroke = Stroke {
-        width: 1.4,
-        line_cap: tiny_skia::LineCap::Round,
-        ..Stroke::default()
-    };
-    for (r, k) in [(3.0, 0.75), (6.0, 0.8)] {
-        let mut arc = PathBuilder::new();
-        let (cx, cy) = (x + 8.0, y + 8.0);
-        let a = std::f32::consts::FRAC_PI_4 * k * 1.2;
-        arc.move_to(cx + r * (-a).cos(), cy + r * (-a).sin());
-        arc.quad_to(cx + r / a.cos(), cy, cx + r * a.cos(), cy + r * a.sin());
-        if let Some(p) = arc.finish() {
-            pm.stroke_path(&p, &paint(c), &stroke, t, None);
-        }
-    }
-}
-
-fn mic(pm: &mut PixmapMut, x: f32, y: f32, c: [u8; 4], t: Transform) {
-    fill(pm, R::new(x + 5.0, y + 1.0, 6.0, 9.0), 3.0, c, t);
-    let stroke = Stroke {
-        width: 1.4,
-        line_cap: tiny_skia::LineCap::Round,
-        ..Stroke::default()
-    };
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + 2.5, y + 7.0);
-    pb.cubic_to(x + 2.5, y + 13.0, x + 13.5, y + 13.0, x + 13.5, y + 7.0);
-    pb.move_to(x + 8.0, y + 12.0);
-    pb.line_to(x + 8.0, y + 15.0);
-    if let Some(p) = pb.finish() {
-        pm.stroke_path(&p, &paint(c), &stroke, t, None);
-    }
-}
-
-fn chrome(lay: &Layout, s: f32, px: (u32, u32)) -> Result<Pixmap, String> {
-    let mut chrome = Pixmap::new(px.0, px.1).ok_or_else(|| format!("panel {px:?}"))?;
-    shadow(chrome.data_mut(), px, lay.panel, s);
-    let mut pm = chrome.as_mut();
-    let t = Transform::from_scale(s, s);
-    fill(&mut pm, lay.panel, 12.0, PANEL, t);
-    if let Some(p) = lay
-        .panel
-        .grow(-0.5, -0.5)
-        .scaled(1.0)
-        .and_then(|r| draw::rounded(r, 11.5))
-    {
-        let stroke = Stroke {
-            width: 1.0,
-            ..Stroke::default()
-        };
-        pm.stroke_path(&p, &paint(BORDER), &stroke, t, None);
-    }
-    fill(
-        &mut pm,
-        R::new(lay.panel.x + 1.0, lay.panel.y + HEADER, lay.panel.w - 2.0, 1.0),
-        0.0,
-        BORDER,
-        t,
-    );
-    fill(&mut pm, lay.video_box, VIDEO_RADIUS, SCREEN, t);
-    Ok(chrome)
-}
-
-fn shadow(data: &mut [u8], px: (u32, u32), panel: R, s: f32) {
-    let (hw, hh) = (panel.w / 2.0, panel.h / 2.0);
-    let (cx, cy) = (panel.x + hw, panel.y + hh + 6.0);
-    let radius = 12.0;
-    let spread = MARGIN - 4.0;
-    let stride = px.0 as usize * 4;
-    for (y, row) in data.chunks_exact_mut(stride).enumerate() {
-        let qy = ((y as f32 + 0.5) / s - cy).abs() - hh + radius;
-        for (x, d) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let qx = ((x as f32 + 0.5) / s - cx).abs() - hw + radius;
-            let dist = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - radius;
-            let k = 1.0 - (dist / spread).clamp(0.0, 1.0);
-            d[3] = (k * k * 110.0) as u8;
-        }
-    }
-}
-
-pub fn loudness(peak: f32) -> f32 {
-    if peak <= 0.0 {
-        return 0.0;
-    }
-    ((20.0 * peak.log10() + 48.0) / 48.0).clamp(0.0, 1.0)
-}
-
-fn corner_coverage(radius: f32) -> Vec<u8> {
-    let r = radius.ceil().max(1.0) as usize;
-    let mut out = vec![255u8; r * r];
-    for j in 0..r {
-        for i in 0..r {
-            let dx = radius - (i as f32 + 0.5);
-            let dy = radius - (j as f32 + 0.5);
-            if dx <= 0.0 || dy <= 0.0 {
-                continue;
-            }
-            let d = (dx * dx + dy * dy).sqrt();
-            out[j * r + i] = ((radius - d + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
-        }
-    }
-    out
-}
-
-pub fn clock(t: f32) -> String {
-    let t = t.max(0.0).floor() as u32;
-    format!("{}:{:02}", t / 60, t % 60)
+pub fn length(t: f32) -> String {
+    let n = tenths(t);
+    if n < 600 { seconds(t) } else { stamp(t) }
 }
 
 pub fn seconds(t: f32) -> String {
-    let t = t.max(0.0);
-    if t < 10.0 {
-        format!("{:.1} s", t).replace('.', ",")
-    } else {
-        format!("{} s", t.round() as u32)
+    let n = tenths(t);
+    format!("{},{} s", n / 10, n % 10)
+}
+
+fn ordered(mut sizes: Vec<u64>, fixed: &[bool]) -> Vec<u64> {
+    let known = |range: std::ops::Range<usize>, sizes: &[u64]| {
+        range
+            .filter(|&j| fixed.get(j).copied().unwrap_or(false))
+            .map(|j| sizes[j])
+            .collect::<Vec<_>>()
+    };
+    for i in 0..sizes.len() {
+        if fixed.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        if let Some(&lo) = known(i + 1..sizes.len(), &sizes).iter().max() {
+            sizes[i] = sizes[i].max(lo);
+        }
+        if let Some(&hi) = known(0..i, &sizes).iter().min() {
+            sizes[i] = sizes[i].min(hi);
+        }
     }
+    sizes
 }
 
 pub fn megabytes(bytes: u64) -> String {
     let mb = bytes as f64 / 1_000_000.0;
-    if mb < 0.1 {
+    if mb < 0.995 {
         format!("{} KB", (bytes as f64 / 1000.0).round().max(1.0) as u64)
-    } else if mb < 10.0 {
+    } else if mb < 9.95 {
         format!("{mb:.1} MB").replace('.', ",")
     } else {
         format!("{} MB", mb.round() as u64)
@@ -1648,9 +1783,8 @@ mod tests {
 
     #[test]
     fn labels_read_in_portuguese() {
-        assert_eq!(clock(74.9), "1:14");
         assert_eq!(seconds(4.26), "4,3 s");
-        assert_eq!(seconds(12.6), "13 s");
+        assert_eq!(seconds(12.6), "12,6 s");
         assert_eq!(megabytes(6_100_000), "6,1 MB");
         assert_eq!(megabytes(18_400_000), "18 MB");
         assert_eq!(megabytes(42_000), "42 KB");
@@ -1661,5 +1795,45 @@ mod tests {
         assert_eq!(loudness(0.0), 0.0);
         assert_eq!(loudness(1.0), 1.0);
         assert!((loudness(10f32.powf(-24.0 / 20.0)) - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn durations_share_one_rounding() {
+        assert_eq!(
+            (length(125.5), stamp(125.5)),
+            ("2:05,5".to_string(), "2:05,5".to_string())
+        );
+        assert_eq!(
+            (length(20.5), stamp(20.5)),
+            ("20,5 s".to_string(), "0:20,5".to_string())
+        );
+        assert_eq!(
+            (length(9.96), stamp(9.96)),
+            ("10,0 s".to_string(), "0:10,0".to_string())
+        );
+        assert_eq!(
+            (length(59.96), stamp(59.96)),
+            ("1:00,0".to_string(), "1:00,0".to_string())
+        );
+        assert_eq!(length(5.44), "5,4 s");
+    }
+
+    #[test]
+    fn sizes_switch_units_without_odd_roundings() {
+        assert_eq!(megabytes(994_000), "994 KB");
+        assert_eq!(megabytes(996_000), "1,0 MB");
+        assert_eq!(megabytes(9_960_000), "10 MB");
+        assert_eq!(megabytes(200), "1 KB");
+    }
+
+    #[test]
+    fn ordered_respects_exact_sizes_and_keeps_estimates_monotonic() {
+        assert_eq!(ordered(vec![300, 500, 100], &[false, true, false]), vec![500, 500, 100]);
+        assert_eq!(ordered(vec![900, 200, 300], &[true, false, true]), vec![900, 300, 300]);
+        assert_eq!(
+            ordered(vec![900, 400, 100], &[false, false, false]),
+            vec![900, 400, 100]
+        );
+        assert_eq!(ordered(vec![50, 400, 100], &[true, true, false]), vec![50, 400, 50]);
     }
 }

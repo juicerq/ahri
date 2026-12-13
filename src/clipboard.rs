@@ -44,8 +44,10 @@ impl Clipboard {
         }
     }
 
-    pub fn set(&mut self, payload: Payload, qh: &QueueHandle<App>) -> Result<(), String> {
-        let device = self.device.as_ref().ok_or("no seat for clipboard")?;
+    pub fn set(&mut self, payload: Payload, qh: &QueueHandle<App>) -> Result<(), (String, Option<Payload>)> {
+        let Some(device) = self.device.as_ref() else {
+            return Err(("no seat for clipboard".into(), Some(payload)));
+        };
         let source = self.manager.create_data_source(qh, ClipData);
         for (mime, _) in &payload.entries {
             source.offer(mime.to_string());

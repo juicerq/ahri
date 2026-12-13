@@ -11,7 +11,8 @@ const META: i32 = 0x1000_0000;
 const SHIFT: i32 = 0x0200_0000;
 const KEY_R: i32 = 0x52;
 const KEY_S: i32 = 0x53;
-const SET_PRESENT_NO_AUTOLOADING: u32 = 2 | 4;
+const SET_PRESENT: u32 = 2;
+const IS_DEFAULT: u32 = 8;
 const TAKEOVER_FROM: &str = "org.kde.spectacle.desktop";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,10 +33,12 @@ const ACTIONS: [(Action, &str, &str, i32); 2] = [
 
 pub fn spawn(tx: Sender<Msg>) {
     std::thread::spawn(move || {
-        if let Err(e) = zbus::block_on(run(&tx)) {
-            eprintln!("ahri: shortcuts: {e}");
-            let _ = tx.send(Msg::Fatal(format!("shortcuts: {e}")));
-        }
+        let error = match zbus::block_on(run(&tx)) {
+            Ok(()) => "kglobalaccel stopped sending shortcuts".to_string(),
+            Err(e) => e.to_string(),
+        };
+        eprintln!("ahri: shortcuts: {error}");
+        let _ = tx.send(Msg::Fatal(format!("shortcuts: {error}")));
     });
 }
 
@@ -43,7 +46,9 @@ async fn run(tx: &Sender<Msg>) -> zbus::Result<()> {
     let conn = Connection::session().await?;
 
     for (_, name, friendly, key) in ACTIONS {
-        register(&conn, name, friendly, key).await?;
+        if let Some(problem) = register(&conn, name, friendly, key).await? {
+            let _ = tx.send(Msg::Notify("Atalho do Ahri indisponível".into(), problem));
+        }
     }
 
     let path: OwnedObjectPath = call(&conn, "getComponent", &(COMPONENT,)).await?.body().deserialize()?;
@@ -72,34 +77,58 @@ async fn run(tx: &Sender<Msg>) -> zbus::Result<()> {
     Ok(())
 }
 
-async fn register(conn: &Connection, name: &str, friendly: &str, key: i32) -> zbus::Result<()> {
+async fn register(conn: &Connection, name: &str, friendly: &str, key: i32) -> zbus::Result<Option<String>> {
     let id = vec![COMPONENT, name, COMPONENT_NAME, friendly];
     call(conn, "doRegister", &(&id,)).await?;
+    call(conn, "setShortcut", &(&id, vec![key], IS_DEFAULT)).await?;
 
-    let owner: Vec<String> = call(conn, "action", &(key,)).await?.body().deserialize()?;
-    match owner.first().map(String::as_str) {
-        None | Some(COMPONENT) => {}
-        Some(TAKEOVER_FROM) => {
-            let keys: Vec<i32> = call(conn, "shortcut", &(&owner,)).await?.body().deserialize()?;
-            let keep: Vec<i32> = keys.into_iter().filter(|k| *k != key).collect();
-            eprintln!("ahri: taking {friendly} shortcut from {}", owner[..2].join("/"));
-            call(conn, "setForeignShortcut", &(&owner, keep)).await?;
-        }
-        Some(_) => eprintln!("ahri: {friendly} shortcut is also bound to {}", owner[..2].join("/")),
-    }
-
-    if !set(conn, &id, key).await? {
-        eprintln!("ahri: kglobalaccel refused shortcut for {name}");
-    }
-    Ok(())
-}
-
-async fn set(conn: &Connection, id: &[&str], key: i32) -> zbus::Result<bool> {
-    let keys: Vec<i32> = call(conn, "setShortcut", &(id, vec![key], SET_PRESENT_NO_AUTOLOADING))
+    let active: Vec<i32> = call(conn, "setShortcut", &(&id, vec![key], SET_PRESENT))
         .await?
         .body()
         .deserialize()?;
-    Ok(keys == [key])
+    if active.is_empty() {
+        eprintln!("ahri: {friendly} has no shortcut");
+        return Ok(None);
+    }
+    if active != [key] {
+        eprintln!("ahri: {friendly} uses the shortcut chosen in System Settings");
+    }
+
+    let mut taken = None;
+    for k in active {
+        let mut owner = owner_of(conn, k).await?;
+        for _ in 0..4 {
+            if k != key || owner.first().map(String::as_str) != Some(TAKEOVER_FROM) {
+                break;
+            }
+            let keys: Vec<i32> = call(conn, "shortcut", &(&owner,)).await?.body().deserialize()?;
+            let keep: Vec<i32> = keys.into_iter().filter(|other| *other != key).collect();
+            eprintln!("ahri: taking {friendly} shortcut from {}", owner.join("/"));
+            call(conn, "setForeignShortcut", &(&owner, keep)).await?;
+            owner = owner_of(conn, k).await?;
+        }
+        if owner.first().is_some_and(|c| c != COMPONENT) {
+            let app = owner
+                .get(2)
+                .filter(|n| !n.is_empty())
+                .or(owner.first())
+                .cloned()
+                .unwrap_or_default();
+            let who = match owner.get(3).filter(|n| !n.is_empty() && **n != app) {
+                Some(action) => format!("\"{action}\" ({app})"),
+                None => format!("\"{app}\""),
+            };
+            eprintln!("ahri: {friendly} shortcut is bound to {}", owner.join("/"));
+            taken.get_or_insert(format!(
+                "{friendly}: a tecla já é usada por {who}. Escolha outra em Configurações do Sistema → Atalhos → Ahri."
+            ));
+        }
+    }
+    Ok(taken)
+}
+
+async fn owner_of(conn: &Connection, key: i32) -> zbus::Result<Vec<String>> {
+    call(conn, "action", &(key,)).await?.body().deserialize()
 }
 
 async fn call<B>(conn: &Connection, method: &str, body: &B) -> zbus::Result<zbus::Message>

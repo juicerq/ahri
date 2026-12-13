@@ -18,6 +18,16 @@ pub enum Mark {
     Ellipse(Point, Point, Color),
 }
 
+impl Mark {
+    pub fn visible(&self) -> bool {
+        match self {
+            Mark::Draw(points, _) => !points.is_empty(),
+            Mark::Arrow(a, b, _) => (b.x - a.x).hypot(b.y - a.y) >= 1.0,
+            Mark::Rect(a, b, _) | Mark::Ellipse(a, b, _) => (b.x - a.x).abs() >= 1.0 && (b.y - a.y).abs() >= 1.0,
+        }
+    }
+}
+
 pub const PALETTE: [(u8, u8, u8); 6] = [
     (235, 40, 40),
     (250, 204, 21),
@@ -27,7 +37,7 @@ pub const PALETTE: [(u8, u8, u8); 6] = [
     (17, 17, 17),
 ];
 
-const DIM: u32 = 140;
+pub const DIM: u32 = 140;
 
 pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
     Color::from_rgba8(b, g, r, a)
@@ -153,7 +163,11 @@ pub fn draw_mark(canvas: &mut PixmapMut, mark: &Mark, width: f32, transform: Tra
         }
         Mark::Rect(a, b, _) => {
             if let Some(rect) = Sel::from_points(*a, *b).rect() {
-                canvas.stroke_path(&PathBuilder::from_rect(rect), &p, &stroke, transform, mask);
+                let square = Stroke {
+                    line_join: LineJoin::Miter,
+                    ..stroke.clone()
+                };
+                canvas.stroke_path(&PathBuilder::from_rect(rect), &p, &square, transform, mask);
             }
         }
         Mark::Ellipse(a, b, _) => {
@@ -164,10 +178,35 @@ pub fn draw_mark(canvas: &mut PixmapMut, mark: &Mark, width: f32, transform: Tra
     }
 }
 
+pub fn snap_angle(start: Point, p: Point) -> Point {
+    let (dx, dy) = (p.x - start.x, p.y - start.y);
+    let len = dx.hypot(dy);
+    let step = std::f32::consts::FRAC_PI_4;
+    let angle = (dy.atan2(dx) / step).round() * step;
+    Point::from_xy(start.x + len * angle.cos(), start.y + len * angle.sin())
+}
+
 pub fn squared(start: Point, p: Point) -> Point {
     let (dx, dy) = (p.x - start.x, p.y - start.y);
     let side = dx.abs().max(dy.abs());
     Point::from_xy(start.x + side.copysign(dx), start.y + side.copysign(dy))
+}
+
+pub fn fit(start: Point, end: Point, bounds: Rect) -> Point {
+    let (dx, dy) = (end.x - start.x, end.y - start.y);
+    let reach = |d: f32, from: f32, lo: f32, hi: f32| {
+        if d > 0.0 {
+            (hi - from) / d
+        } else if d < 0.0 {
+            (lo - from) / d
+        } else {
+            1.0
+        }
+    };
+    let t = reach(dx, start.x, bounds.left(), bounds.right())
+        .min(reach(dy, start.y, bounds.top(), bounds.bottom()))
+        .clamp(0.0, 1.0);
+    Point::from_xy(start.x + dx * t, start.y + dy * t)
 }
 
 pub fn dim_into(dst: &mut [u8], src: &[u8]) {
@@ -225,27 +264,36 @@ pub fn make_opaque(data: &mut [u8]) {
 }
 
 pub fn selection_frame(canvas: &mut PixmapMut, sel: &Sel, gap: f32, color: Color, scale: f32) {
-    let line_w = 1.0 * scale;
-    let corner_w = 3.0 * scale;
+    let line_w = scale.round().max(1.0);
+    let corner_w = (3.0 * scale).round();
     let len = 14.0 * scale;
     let radius = 4.0 * scale;
-    let g = gap * scale;
+    let g = (gap * scale).round();
 
     let mut line_color = color;
-    line_color.set_alpha(0.4);
-    let o = g + line_w / 2.0;
-    if let Some(rect) = Rect::from_xywh(sel.x - o, sel.y - o, sel.w + o * 2.0, sel.h + o * 2.0) {
-        let stroke = Stroke {
-            width: line_w,
-            ..Stroke::default()
-        };
-        canvas.stroke_path(
-            &PathBuilder::from_rect(rect),
-            &paint(line_color),
-            &stroke,
-            Transform::identity(),
-            None,
-        );
+    line_color.set_alpha(0.7);
+    let stroke = Stroke {
+        width: line_w,
+        ..Stroke::default()
+    };
+    for (offset, paint) in [
+        (g + line_w * 1.5, self::paint(Color::from_rgba8(0, 0, 0, 90))),
+        (g + line_w / 2.0, self::paint(line_color)),
+    ] {
+        if let Some(rect) = Rect::from_xywh(
+            sel.x - offset,
+            sel.y - offset,
+            sel.w + offset * 2.0,
+            sel.h + offset * 2.0,
+        ) {
+            canvas.stroke_path(
+                &PathBuilder::from_rect(rect),
+                &paint,
+                &stroke,
+                Transform::identity(),
+                None,
+            );
+        }
     }
 
     let o = g + corner_w / 2.0;
@@ -273,6 +321,35 @@ pub fn selection_frame(canvas: &mut PixmapMut, sel: &Sel, gap: f32, color: Color
             ..Stroke::default()
         };
         canvas.stroke_path(&path, &paint(color), &stroke, Transform::identity(), None);
+    }
+}
+
+pub fn record_ring(canvas: &mut PixmapMut, sel: &Sel, gap: f32, scale: f32, stopping: bool) {
+    let px = scale.round().max(1.0);
+    let g = (gap * scale).round();
+    let core = if stopping {
+        rgba(170, 172, 178, 255)
+    } else {
+        frame_red()
+    };
+    for (inset, width, color) in [
+        (g + px * 3.5, px, rgba(0, 0, 0, 150)),
+        (g + px * 2.5, px, rgba(255, 255, 255, 220)),
+        (g + px, px * 2.0, core),
+    ] {
+        if let Some(rect) = Rect::from_xywh(sel.x - inset, sel.y - inset, sel.w + inset * 2.0, sel.h + inset * 2.0) {
+            let stroke = Stroke {
+                width,
+                ..Stroke::default()
+            };
+            canvas.stroke_path(
+                &PathBuilder::from_rect(rect),
+                &paint(color),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
+        }
     }
 }
 
@@ -368,5 +445,86 @@ mod tests {
         assert!(!painted(&pixmap, 50, 50));
         assert!(!painted(&pixmap, 20, 30));
         assert!(!painted(&pixmap, 80, 70));
+    }
+
+    #[test]
+    fn fit_shortens_along_the_ray_to_stay_inside() {
+        let bounds = Rect::from_ltrb(10.0, 10.0, 90.0, 90.0).unwrap();
+        let start = Point::from_xy(50.0, 50.0);
+        let end = fit(start, Point::from_xy(130.0, 90.0), bounds);
+        assert_eq!((end.x, end.y), (90.0, 70.0));
+        let end = fit(start, Point::from_xy(20.0, 20.0), bounds);
+        assert_eq!((end.x, end.y), (20.0, 20.0));
+        let end = fit(start, squared(start, Point::from_xy(0.0, 70.0)), bounds);
+        assert_eq!((end.x, end.y), (10.0, 90.0));
+    }
+
+    #[test]
+    fn snap_angle_locks_to_45_degrees() {
+        let start = Point::from_xy(0.0, 0.0);
+        let end = snap_angle(start, Point::from_xy(100.0, 10.0));
+        assert!((end.x - 100.5).abs() < 0.01 && end.y.abs() < 0.01);
+        let end = snap_angle(start, Point::from_xy(60.0, 50.0));
+        assert!((end.x - end.y).abs() < 0.01);
+    }
+
+    #[test]
+    fn tiny_marks_are_not_kept() {
+        let (a, c) = (Point::from_xy(10.0, 10.0), palette(0));
+        assert!(!Mark::Arrow(a, Point::from_xy(10.5, 10.0), c).visible());
+        assert!(!Mark::Rect(a, Point::from_xy(40.0, 10.5), c).visible());
+        assert!(Mark::Rect(a, Point::from_xy(40.0, 30.0), c).visible());
+        assert!(Mark::Draw(vec![a], c).visible());
+    }
+
+    #[test]
+    fn rect_corners_are_square() {
+        let pixmap = rendered(&Mark::Rect(
+            Point::from_xy(20.0, 20.0),
+            Point::from_xy(80.0, 80.0),
+            palette(0),
+        ));
+        for (x, y) in [(18, 18), (81, 18), (18, 81), (81, 81)] {
+            assert_eq!(pixmap.pixel(x, y).unwrap().alpha(), 255, "corner {x},{y}");
+        }
+    }
+
+    #[test]
+    fn record_ring_stays_outside_the_recorded_area() {
+        let mut pixmap = Pixmap::new(120, 120).unwrap();
+        let sel = Sel {
+            x: 30.0,
+            y: 30.0,
+            w: 60.0,
+            h: 60.0,
+        };
+        record_ring(&mut pixmap.as_mut(), &sel, 4.0, 1.0, false);
+        for i in 30..90 {
+            for j in [30, 60, 89] {
+                assert_eq!(pixmap.pixel(i, j).unwrap().alpha(), 0);
+                assert_eq!(pixmap.pixel(j, i).unwrap().alpha(), 0);
+            }
+        }
+        for d in 26..30 {
+            assert_eq!(pixmap.pixel(d, 60).unwrap().alpha(), 0);
+        }
+        for d in 22..26 {
+            assert!(painted(&pixmap, d, 60), "x={d}");
+        }
+    }
+
+    #[test]
+    fn selection_outline_is_whole_pixels_at_fractional_scale() {
+        let mut pixmap = Pixmap::new(100, 100).unwrap();
+        let sel = Sel {
+            x: 40.0,
+            y: 40.0,
+            w: 30.0,
+            h: 30.0,
+        };
+        selection_frame(&mut pixmap.as_mut(), &sel, 0.0, Color::WHITE, 1.5);
+        let row: Vec<u8> = (34..40).map(|x| pixmap.pixel(x, 55).unwrap().alpha()).collect();
+        assert!(row.iter().all(|&a| a == 0 || a >= 90), "{row:?}");
+        assert_eq!(pixmap.pixel(40, 55).unwrap().alpha(), 0);
     }
 }

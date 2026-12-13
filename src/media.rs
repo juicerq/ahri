@@ -18,6 +18,10 @@ const WAVE_RATE: usize = 8000;
 const TRACKS: usize = 2;
 const MIC: usize = 1;
 const DENOISE: &str = "highpass=f=80,afftdn=nr=12:nf=-35";
+const LIGHT_CAP: f32 = 2_500_000.0;
+const MINIMAL_CAP: f32 = 900_000.0;
+const MINIMAL_WIDTH: u32 = 1280;
+const REENCODE: f32 = 0.9;
 
 pub enum Event {
     Frame {
@@ -27,6 +31,7 @@ pub enum Event {
     },
     Ended {
         id: u64,
+        failed: bool,
     },
     Wave {
         review: u64,
@@ -37,6 +42,7 @@ pub enum Event {
         review: u64,
         secs: Option<f32>,
         fps: Option<f32>,
+        size: Option<(u32, u32)>,
     },
     Progress {
         id: u64,
@@ -81,29 +87,55 @@ pub struct Source {
     pub duration: f32,
     pub bytes: u64,
     pub fps: f32,
+    pub width: u32,
+    pub calibration: f32,
 }
 
 impl Source {
     fn video_bps(&self) -> f32 {
         let total = self.bytes as f32 * 8.0 / self.duration.max(0.1);
-        (total - 220_000.0).max(60_000.0)
+        (total - 220_000.0).max(60_000.0) * self.calibration
+    }
+
+    pub fn calibrate(&mut self, s: &Settings, size: u64) {
+        if s.quality != Quality::Original {
+            return;
+        }
+        let secs = (s.to.min(self.duration) - s.from).max(0.1);
+        let audio = if s.tracks.iter().any(|&t| t) {
+            Self::audio_bps(s.quality) as f32
+        } else {
+            0.0
+        };
+        let observed = (size as f32 * 8.0 / secs - audio).max(1.0);
+        let predicted = self.target_bps(s).max(1.0);
+        self.calibration = (self.calibration * observed / predicted).clamp(0.02, 50.0);
     }
 
     pub fn trimmed(&self, from: f32, to: f32) -> bool {
         from > 0.001 || to < self.duration - 0.001
     }
 
-    fn reduces_fps(fps: u32) -> bool {
-        fps < RECORD_FPS
+    pub fn reduces_fps(&self, fps: u32) -> bool {
+        (fps as f32) < self.fps * 0.95
     }
 
-    fn target_bps(&self, q: Quality, fps: u32) -> f32 {
+    fn copies(&self, s: &Settings) -> bool {
+        s.quality == Quality::Original && !self.trimmed(s.from, s.to) && !self.reduces_fps(s.fps)
+    }
+
+    fn target_bps(&self, s: &Settings) -> f32 {
+        let bps = self.video_bps();
+        if self.copies(s) {
+            return bps;
+        }
         let src = self.fps.max(1.0);
-        let bps = self.video_bps() * ((fps as f32).min(src) / src).powf(0.7);
-        match q {
-            Quality::Original => bps,
-            Quality::Light => (bps * 0.6).clamp(150_000.0, 2_500_000.0),
-            Quality::Minimal => (bps * 0.3).clamp(80_000.0, 900_000.0),
+        let frames = ((s.fps as f32).min(src) / src).powf(0.7);
+        let shrink = (MINIMAL_WIDTH as f32 / self.width.max(1) as f32).min(1.0).powf(1.5);
+        match s.quality {
+            Quality::Original => bps * REENCODE * frames,
+            Quality::Light => (bps * 0.6 * frames).min(LIGHT_CAP),
+            Quality::Minimal => (bps * 0.3 * frames * shrink).min(MINIMAL_CAP),
         }
     }
 
@@ -112,13 +144,13 @@ impl Source {
     }
 
     pub fn estimate(&self, s: &Settings) -> u64 {
-        let secs = (s.to - s.from).max(0.0);
+        let secs = (s.to.min(self.duration) - s.from).max(0.0);
         let audio = if s.tracks.iter().any(|&t| t) {
             Self::audio_bps(s.quality) as f32
         } else {
             0.0
         };
-        ((self.target_bps(s.quality, s.fps) + audio) * secs / 8.0) as u64
+        ((self.target_bps(s) + audio) * secs / 8.0) as u64
     }
 
     pub fn export_args(&self, s: &Settings, out: &Path) -> Vec<String> {
@@ -129,35 +161,32 @@ impl Source {
         }
         a.extend(["-i".into(), self.path.to_string_lossy().into_owned()]);
         a.extend(["-map", "0:v:0"].map(String::from));
-        let rate = |bps: f32| {
-            [
-                "-b:v".to_string(),
-                format!("{}", bps as u32),
-                "-maxrate".into(),
-                format!("{}", (bps * 1.5) as u32),
-                "-bufsize".into(),
-                format!("{}", (bps * 2.0) as u32),
-            ]
-        };
-        let x264 = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"].map(String::from);
-        let reduced = Self::reduces_fps(s.fps);
-        if s.quality == Quality::Original && !trimmed && !reduced {
+        if self.copies(s) {
             a.extend(["-c:v", "copy"].map(String::from));
         } else {
             let mut vf = Vec::new();
-            if reduced {
+            if self.reduces_fps(s.fps) {
                 vf.push(format!("fps={}", s.fps));
             }
             if s.quality == Quality::Minimal {
-                vf.push("scale=w='min(iw,1280)':h=-2".into());
+                vf.push(format!("scale=w='min(iw,{MINIMAL_WIDTH})':h=-2"));
             }
             if !vf.is_empty() {
                 a.extend(["-vf".into(), vf.join(",")]);
             }
-            a.extend(x264);
-            match s.quality {
-                Quality::Original => a.extend(["-crf", "18"].map(String::from)),
-                q => a.extend(rate(self.target_bps(q, s.fps))),
+            a.extend(["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"].map(String::from));
+            if s.quality == Quality::Original {
+                a.extend(["-crf", "18"].map(String::from));
+            } else {
+                let bps = self.target_bps(s).max(40_000.0);
+                a.extend([
+                    "-b:v".to_string(),
+                    format!("{}", bps as u32),
+                    "-maxrate".into(),
+                    format!("{}", (bps * 1.5) as u32),
+                    "-bufsize".into(),
+                    format!("{}", (bps * 2.0) as u32),
+                ]);
             }
         }
         match audio_graph(&s.tracks) {
@@ -220,12 +249,14 @@ fn ffmpeg(args: &[String], nice: bool) -> std::io::Result<Child> {
     cmd.spawn()
 }
 
-fn last_error(stderr: Option<std::process::ChildStderr>) -> String {
-    let mut s = String::new();
-    if let Some(mut e) = stderr {
-        let _ = e.read_to_string(&mut s);
-    }
-    s.lines().last().unwrap_or_default().to_string()
+fn drain(stderr: Option<std::process::ChildStderr>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut e) = stderr {
+            let _ = e.read_to_string(&mut s);
+        }
+        s.lines().last().unwrap_or_default().to_string()
+    })
 }
 
 pub struct Proc {
@@ -289,7 +320,10 @@ pub fn play(req: PlayRequest, id: u64, pool: FramePool, tx: Sender<Msg>) -> Resu
     } else {
         format!("fps={PREVIEW_FPS},")
     };
-    let mut graph = format!("[0:v:0]{pace}scale={w}:{h}:flags=bilinear,format=bgra[v]");
+    let mut graph = format!(
+        "[0:v:0]{pace}scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bilinear,\
+         pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x0b0c0f,format=bgra[v]"
+    );
     if let Some(g) = &audio {
         graph.push(';');
         graph.push_str(g);
@@ -300,13 +334,26 @@ pub fn play(req: PlayRequest, id: u64, pool: FramePool, tx: Sender<Msg>) -> Resu
     }
     a.extend(["-f", "rawvideo", "pipe:1"].map(String::from));
     if audio.is_some() {
-        a.extend(["-map", "[a]", "-f", "pulse", "-buffer_duration", "40", "Ahri"].map(String::from));
+        a.extend(
+            [
+                "-map",
+                "[a]",
+                "-f",
+                "pulse",
+                "-buffer_duration",
+                "40",
+                "-name",
+                "Ahri",
+                "Prévia",
+            ]
+            .map(String::from),
+        );
     }
 
     let mut child = ffmpeg(&a, false).map_err(|e| format!("ffmpeg: {e}"))?;
     let pid = child.id() as i32;
     let mut stdout = child.stdout.take().ok_or("ffmpeg stdout")?;
-    let stderr = child.stderr.take();
+    let errors = drain(child.stderr.take());
     let still = req.still;
     let len = w as usize * h as usize * 4;
     std::thread::spawn(move || {
@@ -329,12 +376,12 @@ pub fn play(req: PlayRequest, id: u64, pool: FramePool, tx: Sender<Msg>) -> Resu
                 return;
             }
         }
-        let err = last_error(stderr);
-        let status = child.wait();
-        if !err.is_empty() && status.is_ok_and(|s| !s.success() && s.code().is_some()) {
+        let err = errors.join().unwrap_or_default();
+        let failed = child.wait().is_ok_and(|s| !s.success() && s.code().is_some());
+        if failed && !err.is_empty() {
             eprintln!("ahri: preview: {err}");
         }
-        let _ = tx.send(Msg::Media(Event::Ended { id }));
+        let _ = tx.send(Msg::Media(Event::Ended { id, failed }));
     });
     Ok(Proc { pid })
 }
@@ -362,7 +409,7 @@ pub fn probe(path: &Path, review: u64, tx: Sender<Msg>) {
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=duration,avg_frame_rate",
+                "stream=duration,avg_frame_rate,width,height",
                 "-of",
                 "default=noprint_wrappers=1",
             ])
@@ -373,15 +420,20 @@ pub fn probe(path: &Path, review: u64, tx: Sender<Msg>) {
             .ok()
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .unwrap_or_default();
-        let (secs, fps) = parse_probe(&text);
+        let (secs, fps, size) = parse_probe(&text);
         if secs.is_none() {
             eprintln!("ahri: probe {}: no video duration", path.display());
         }
-        let _ = tx.send(Msg::Media(Event::Probed { review, secs, fps }));
+        let _ = tx.send(Msg::Media(Event::Probed {
+            review,
+            secs,
+            fps,
+            size,
+        }));
     });
 }
 
-fn parse_probe(text: &str) -> (Option<f32>, Option<f32>) {
+fn parse_probe(text: &str) -> (Option<f32>, Option<f32>, Option<(u32, u32)>) {
     let field = |key: &str| {
         text.lines()
             .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))
@@ -396,7 +448,8 @@ fn parse_probe(text: &str) -> (Option<f32>, Option<f32>) {
             Some(n.parse::<f32>().ok()? / d.parse::<f32>().ok()?)
         })
         .filter(|v| v.is_finite() && *v > 0.0);
-    (secs, fps)
+    let dim = |key: &str| field(key).and_then(|v| v.parse::<u32>().ok()).filter(|&v| v > 0);
+    (secs, fps, dim("width").zip(dim("height")))
 }
 
 fn wave(path: &Path, track: usize) -> Result<Vec<f32>, String> {
@@ -419,6 +472,7 @@ fn wave(path: &Path, track: usize) -> Result<Vec<f32>, String> {
     .map(String::from)
     .to_vec();
     let mut child = ffmpeg(&args, true).map_err(|e| e.to_string())?;
+    let errors = drain(child.stderr.take());
     let mut raw = Vec::new();
     child
         .stdout
@@ -426,7 +480,7 @@ fn wave(path: &Path, track: usize) -> Result<Vec<f32>, String> {
         .ok_or("stdout")?
         .read_to_end(&mut raw)
         .map_err(|e| e.to_string())?;
-    let err = last_error(child.stderr.take());
+    let err = errors.join().unwrap_or_default();
     let status = child.wait().map_err(|e| e.to_string())?;
     if !status.success() || raw.is_empty() {
         return Err(err);
@@ -454,7 +508,7 @@ pub fn export(source: &Source, s: &Settings, out: &Path, id: u64, tx: Sender<Msg
     let mut child = ffmpeg(&args, true).map_err(|e| format!("ffmpeg: {e}"))?;
     let pid = child.id() as i32;
     let stdout = child.stdout.take().ok_or("ffmpeg stdout")?;
-    let stderr = child.stderr.take();
+    let errors = drain(child.stderr.take());
     let total = ((s.to - s.from).max(0.01) * 1_000_000.0) as f64;
     let out = out.to_path_buf();
     std::thread::spawn(move || {
@@ -468,11 +522,14 @@ pub fn export(source: &Source, s: &Settings, out: &Path, id: u64, tx: Sender<Msg
                 }
             }
         }
-        let err = last_error(stderr);
+        let err = errors.join().unwrap_or_default();
         let status = child.wait();
         let result = match status {
             Ok(st) if st.success() => out.metadata().map(|m| m.len()).map_err(|e| e.to_string()),
-            Ok(st) => Err(format!("ffmpeg {st}: {err}")),
+            Ok(st) if err.contains("No space left") => Err(format!(
+                "O ffmpeg parou ({st}): o disco está cheio; libere espaço e tente de novo"
+            )),
+            Ok(st) => Err(format!("O ffmpeg parou ({st}). Mensagem do ffmpeg: {err}")),
             Err(e) => Err(e.to_string()),
         };
         let _ = tx.send(Msg::Media(Event::Exported { id, result }));
@@ -490,6 +547,8 @@ mod tests {
             duration: 10.0,
             bytes: 2_500_000,
             fps: 60.0,
+            width: 1920,
+            calibration: 1.0,
         }
     }
 
@@ -562,10 +621,11 @@ mod tests {
 
     #[test]
     fn probe_reads_duration_and_rate() {
-        let (secs, fps) = parse_probe("avg_frame_rate=7200/121\nduration=12.100000\n");
+        let (secs, fps, size) = parse_probe("width=1600\nheight=1000\navg_frame_rate=7200/121\nduration=12.100000\n");
         assert_eq!(secs, Some(12.1));
         assert!((fps.unwrap() - 59.504).abs() < 0.01);
-        assert_eq!(parse_probe("avg_frame_rate=0/0\nduration=N/A\n"), (None, None));
+        assert_eq!(size, Some((1600, 1000)));
+        assert_eq!(parse_probe("avg_frame_rate=0/0\nduration=N/A\n"), (None, None, None));
     }
 
     #[test]
@@ -582,5 +642,46 @@ mod tests {
     fn peaks_keep_loudest_sample_per_bucket() {
         let samples = [0i16, 100, -32768, 5, 16384, 0].map(i16::to_le_bytes);
         assert_eq!(peaks(&samples, 3), vec![100.0 / 32768.0, 1.0, 0.5]);
+    }
+
+    #[test]
+    fn reencoded_original_follows_the_frame_rate() {
+        let mut src = source();
+        src.fps = 120.0;
+        let size = |fps| src.estimate(&at_fps(Quality::Original, fps, 0.0, 10.0, [false, false]));
+        let copy = size(120);
+        assert!(size(30) < copy / 2);
+        assert!(size(60) < copy);
+        assert!(size(30) < size(60));
+    }
+
+    #[test]
+    fn copy_needs_the_source_frame_rate() {
+        let mut src = source();
+        src.fps = 59.5;
+        let a = src.export_args(
+            &at_fps(Quality::Original, 60, 0.0, 10.0, [false, false]),
+            Path::new("/v/o.mp4"),
+        );
+        assert!(a.join(" ").contains("-c:v copy"));
+        src.fps = 120.0;
+        let a = src.export_args(
+            &at_fps(Quality::Original, 60, 0.0, 10.0, [false, false]),
+            Path::new("/v/o.mp4"),
+        );
+        assert!(a.join(" ").contains("-vf fps=60"));
+    }
+
+    #[test]
+    fn calibration_matches_an_exact_original_export() {
+        let mut src = source();
+        let s = at_fps(Quality::Original, 30, 0.0, 10.0, [false, false]);
+        let estimate = src.estimate(&s);
+        src.calibrate(&s, estimate / 2);
+        let after = src.estimate(&s) as f64;
+        assert!((after / (estimate / 2) as f64 - 1.0).abs() < 0.01);
+        let light = at_fps(Quality::Light, 30, 0.0, 10.0, [false, false]);
+        src.calibrate(&light, 1);
+        assert!((src.estimate(&s) as f64 / after - 1.0).abs() < 0.01);
     }
 }
