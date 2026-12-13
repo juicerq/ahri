@@ -126,9 +126,17 @@ impl Recording {
     }
 }
 
+fn recorder(home: Option<PathBuf>) -> Command {
+    let path = home
+        .map(|home| home.join(".local/lib/ahri/gpu-screen-recorder"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("gpu-screen-recorder"));
+    Command::new(path)
+}
+
 fn spawn(region: &str, audio: &[&str], path: &Path) -> std::io::Result<Child> {
     use std::os::unix::process::CommandExt;
-    let mut cmd = Command::new("gpu-screen-recorder");
+    let mut cmd = recorder(std::env::home_dir());
     unsafe {
         cmd.pre_exec(|| {
             for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGQUIT, libc::SIGHUP, libc::SIGPIPE] {
@@ -418,7 +426,7 @@ pub fn export_path(raw: &Path, id: u64) -> PathBuf {
 }
 
 pub fn audio_sources() -> Vec<&'static str> {
-    let listed = Command::new("gpu-screen-recorder")
+    let listed = recorder(std::env::home_dir())
         .arg("--list-audio-devices")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -533,6 +541,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn private_recorder_is_optional() {
+        let home = scratch("recorder");
+        let program = || PathBuf::from(recorder(Some(home.clone())).get_program());
+        assert_eq!(program(), Path::new("gpu-screen-recorder"));
+        let private = home.join(".local/lib/ahri/gpu-screen-recorder");
+        std::fs::create_dir_all(private.parent().unwrap()).unwrap();
+        std::fs::copy("/usr/bin/true", &private).unwrap();
+        assert_eq!(program(), private);
+        std::fs::remove_dir_all(home.clone()).unwrap();
+        assert_eq!(program(), Path::new("gpu-screen-recorder"));
     }
 
     #[test]

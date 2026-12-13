@@ -15,7 +15,35 @@ for tool in ffmpeg ffprobe; do
     fi
 done
 
+recorder="$HOME/.local/lib/ahri/gpu-screen-recorder"
+case "${1:-}" in
+    --nvenc)
+        if [[ $(uname -m) != x86_64 ]]; then
+            echo "O gravador com NVENC requer Linux x86_64." >&2
+            exit 1
+        fi
+        tmp=$(mktemp -d /var/tmp/ahri-nvenc.XXXXXXXX)
+        trap 'rm -rf "$tmp"' EXIT
+        (
+            cd "$tmp"
+            curl -fSL --retry 2 -o recorder.AppImage \
+                'https://github.com/pkgforge-dev/gpu-screen-recorder-AppImage/releases/download/6.1.7%402026-11-17_1794934265/gpu-screen-recorder-6.1.7-anylinux-x86_64.AppImage'
+            echo 'a4da0d14c34dfd5d4a7c12bcc3b9f2a4fc7b37e60c250924326b1bddf4471185  recorder.AppImage' | sha256sum -c -
+            chmod +x recorder.AppImage
+            ./recorder.AppImage --appimage-extract >/dev/null
+            AppDir/shared/bin/gpu-screen-recorder --version
+        )
+        ;;
+    --system-recorder|"") ;;
+    *) echo "Uso: ./install.sh [--nvenc|--system-recorder]" >&2; exit 1 ;;
+esac
+
 cargo build --release
+
+case "${1:-}" in
+    --nvenc) install -Dm755 "$tmp/AppDir/shared/bin/gpu-screen-recorder" "$recorder" ;;
+    --system-recorder) rm -f "$recorder" ;;
+esac
 
 bin="$HOME/.local/bin/ahri"
 apps="$HOME/.local/share/applications"

@@ -108,11 +108,18 @@ O script instala o binário em `~/.local/bin`, registra o Ahri no KWin e liga um
 
 Para trocar as teclas, use Configurações do Sistema → Atalhos → Ahri. A troca vale também depois de reiniciar.
 
+### NVENC em drivers NVIDIA antigos
+
+Se o FFmpeg do sistema exigir uma versão do NVENC mais nova que a do driver, use `./install.sh --nvenc` em Linux x86_64. O instalador baixa com `curl` o [AppImage do GPU Screen Recorder 6.1.7](https://github.com/pkgforge-dev/gpu-screen-recorder-AppImage/releases/tag/6.1.7%402026-11-17_1794934265), confere o SHA-256 e instala só o executável de captura em `~/.local/lib/ahri/`. Ele traz um FFmpeg que negocia a versão do NVENC com o driver. Mantenha o pacote do sistema instalado para o `gsr-kms-server` e o FFmpeg para a revisão.
+
+O Ahri ainda usa a CPU se a GPU estiver indisponível. Durante uma gravação, `nvidia-smi encodersessions` mostra as sessões de codificação na GPU. Encerre a consulta com Ctrl+C. Rodar `./install.sh` preserva a escolha. Para atualizar a cópia privada, repita `./install.sh --nvenc` após atualizar o repositório. Para voltar ao gravador do sistema, rode `./install.sh --system-recorder`.
+
 <details>
 <summary>Remover</summary>
 
 ```sh
 systemctl --user disable --now ahri
+rm -f ~/.local/lib/ahri/gpu-screen-recorder
 qdbus6 org.kde.kglobalaccel /component/ahri org.kde.kglobalaccel.Component.cleanUp
 rm ~/.local/bin/ahri ~/.local/share/applications/ahri.desktop \
    ~/.local/share/icons/hicolor/scalable/apps/ahri.svg ~/.config/systemd/user/ahri.service
